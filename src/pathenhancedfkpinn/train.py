@@ -14,6 +14,12 @@ metrics.jsonl and in final.json["labels"]. Time spent in eval, energies and kapp
 is elapsed - diag_elapsed. Per-word error energies (metrics.word_energies) are an
 "energies" record after every "eval" record (E_w per word, E_level<n> per level; word names in the
 setup record under "energies"); final.json holds the final E_level<n>.
+Optional config keys (absent from base.yaml, so older config hashes do not change):
+    arm_opts.level_weights  arm B: weight c_n per signature level n = 0..N on top of the Parseval
+                            weights (all ones = B). Per-level logs stay unweighted.
+    data.wrap_paths         network-side path states wrapped into the box (fkdata.py).
+    optim.stop_step         stop after this many steps; the learning-rate schedule still spans optim.steps.
+    kappa.full              spectrum of the whole weighted loss at the kappa steps (build_full_spectrum).
 Every random draw is keyed by (seed, purpose, index...), so a resumed run continues exactly.
 """
 
@@ -38,7 +44,9 @@ import yaml
 
 from pathenhancedfkpinn import fkdata, metrics
 from pathenhancedfkpinn.config import ROOT, config_hash
-from pathenhancedfkpinn.diagnostics.gn_spectrum import Blocks, condition_from_spectrum, gn_spectrum, gn_spectrum_blocks
+from pathenhancedfkpinn.diagnostics.gn_spectrum import (
+    Blocks, condition_from_spectrum, gn_spectrum, gn_spectrum_blocks, gn_spectrum_sum, spectrum_summary,
+)  # fmt: skip
 from pathenhancedfkpinn.keys import derive
 from pathenhancedfkpinn.losses import local, pinn, point
 from pathenhancedfkpinn.losses.rsig import per_word_plugin, per_word_ustat
@@ -138,8 +146,24 @@ def _tables_for(cfg):
     return word_tables(cfg["problem"].get("d", 1), A.get("N", 0), A.get("N0", 2))
 
 
+def level_weights(cfg) -> np.ndarray | None:
+    """arm_opts.level_weights as an array c_0..c_N, or None if not set. Arm B only."""
+    A = cfg.get("arm_opts", {})
+    c = A.get("level_weights")
+    if c is None:
+        return None
+    if cfg["arm"] != "B":
+        raise ValueError(f"arm_opts.level_weights is for arm B only (got arm {cfg['arm']!r})")
+    c = np.asarray(c, dtype=np.float64)
+    n = int(A.get("N", 0)) + 1
+    if c.shape != (n,) or not np.all(np.isfinite(c)) or np.any(c < 0):
+        raise ValueError(f"arm_opts.level_weights needs {n} finite values >= 0 (levels 0..N), got {c.tolist()}")
+    return c
+
+
 def build_arm_data(problem, cfg, pts, seed) -> ArmData:
     arm, A, D = cfg["arm"], cfg.get("arm_opts", {}), cfg["data"]
+    c_level = level_weights(cfg)
     x, t = pts["x_fk"], pts["t_fk"]
     ad = ArmData(meta={"n_fk": int(x.shape[0]), "labels": {}})  # labels: MC label errors (empty if exact)
     if arm == "P":
@@ -154,7 +178,8 @@ def build_arm_data(problem, cfg, pts, seed) -> ArmData:
         J = A.get("J") if arm in PATH_ARMS else None
         fk = fkdata.precompute(problem, x, t, seed=seed, M=D["M"], dt=D["dt"], tables=tables,
                                mesh=D.get("mesh", "uniform"), J=J, backend=A.get("sig_backend", "auto"),
-                               block=D.get("path_block"), keep_paths=arm in PATH_ARMS)  # fmt: skip
+                               block=D.get("path_block"), keep_paths=arm in PATH_ARMS,
+                               wrap=D.get("wrap_paths", False))  # fmt: skip
         ad.meta.update(fk.meta)
         ad.arrays.update(ybar=fk.ybar)
         betas = arm in ("B", "Boff")
@@ -165,6 +190,8 @@ def build_arm_data(problem, cfg, pts, seed) -> ArmData:
             ad.arrays.update(Y=fk.Y, Phi=fk.Phi, norms=fk.norms, X=fk.X, dW=fk.dW, s=fk.s)
             level = np.concatenate([[0], tables.level])
             ad.meta.update(level=level, tables=tables)
+            if c_level is not None:
+                ad.meta["level_weights"] = c_level.tolist()
         if arm == "Boff":
             ad.arrays["beta_hat"] = jnp.mean(fk.Y[..., None] * fk.Phi, axis=1) / fk.norms
     if arm in ("C", "D", "Dprime"):
@@ -253,12 +280,14 @@ def make_data_term(problem, cfg, ad: ArmData, u):
         return {f"level{n}": jnp.sum(jnp.where(level == n, Ew, 0.0)) for n in range(n_levels)}
 
     if arm == "B":
+        c_level = level_weights(cfg)
+        c_word = None if c_level is None else jnp.asarray(c_level)[level]
 
         def term(params, key, data):
             idx, b, Yth = batch_R(params, key, data)
             R = Yth - b["Y"]
             Ew = jax.vmap(estimator)(R, b["Phi"], data["arm"]["norms"][idx]).mean(axis=0)
-            return jnp.sum(Ew), level_logs(Ew)
+            return jnp.sum(Ew if c_word is None else c_word * Ew), level_logs(Ew)
 
         return term
 
@@ -277,6 +306,7 @@ def make_data_term(problem, cfg, ad: ArmData, u):
                 problem, x[i], t[i], jax.random.fold_in(key, 0), jax.random.fold_in(key, 1),
                 M=M_p, dt=D["dt"], n_max=n_max, mesh=D.get("mesh", "uniform"), tables=tables,
                 backend=A.get("sig_backend", "auto"), J=A.get("J"), block=None,
+                wrap=D.get("wrap_paths", False),
             )  # fmt: skip
             Yth = model_payoff(u, params, x[i], t[i], out["X"], out["dW"], out["s"], sigma, path_chunk=chunk)
             a = Yth[:, None] * out["Phi"] / out["norms"]
@@ -333,18 +363,85 @@ def build_kappa(problem, cfg, ad: ArmData, u, seed):
             tables = ad.meta["tables"] if arm in ("B", "Boff") else word_tables(problem.d, 0, 0)
             fk = fkdata.precompute(problem, xk, tk, seed=seed + 10_000 * (j + 1), M=M_k, dt=D["dt"],
                                    tables=tables, mesh=D.get("mesh", "uniform"), J=A.get("J"),
-                                   backend=A.get("sig_backend", "auto"))  # fmt: skip
+                                   backend=A.get("sig_backend", "auto"), wrap=D.get("wrap_paths", False))  # fmt: skip
             sigma = problem.sigma()
+            c_level = level_weights(cfg)
+            c_word = 1.0 if c_level is None else jnp.asarray(c_level[ad.meta["level"]])
 
             def block(p, xi, ti, X, dW, s, Phi, norms):  # one point's rows; J built point by point
                 Yth = model_payoff(u, p, xi, ti, X, dW, s, sigma)  # (M_k,)
                 if arm == "E":
                     return Yth / jnp.sqrt(n_c * Yth.shape[0])
                 beta = jnp.mean(Yth[:, None] * Phi, axis=0) / norms  # plug-in
-                return jnp.sqrt(norms / n_c) * beta
+                return jnp.sqrt(c_word * norms / n_c) * beta
 
             out[ts] = Blocks(block, (xk, tk, fk.X, fk.dW, fk.s, fk.Phi, fk.norms))
     return out
+
+
+def build_full_spectrum(problem, cfg, pts, ad: ArmData, u) -> list[Blocks] | None:
+    """Residual blocks of the whole training loss, lam_res R_res + lam_bc R_bc + lam_data R_data, on the
+    run's own points. None unless kappa.full is set:
+
+        full: {n_res: 512, n_bc: 128, n_ic: 128, n_fk: 128, M: 64, path_chunk: null,
+               cutoffs: [1e-2, 1e-4], ratios: [10, 20]}
+
+    Each term uses its first n points, scaled so that the sum of squared rows is that term's weighted
+    mean. Arm B: coefficients averaged over all stored paths of a point (plug-in: path noise adds
+    order 1 / data.M to K). Arm E: one row per path, first M paths of a point."""
+    K = cfg.get("kappa", {})
+    F = K.get("full")
+    if not F or not K.get("steps"):
+        return None
+    arm, lam = cfg["arm"], cfg.get("weights", {})
+    l_res, l_bc, l_data = (float(lam.get(k, 1.0)) for k in ("res", "bc", "data"))
+
+    def first(name_x, name_t, n):
+        n = min(int(n), pts[name_x].shape[0])
+        return n, pts[name_x][:n], (jnp.zeros((n,), jnp.float64) if name_t is None else pts[name_t][:n])
+
+    def value_rows(lam_, n):
+        return lambda p, xi, ti: jnp.sqrt(lam_ / n) * u(p, xi, ti)[None]
+
+    n_r, xr, tr = first("x_res", "t_res", F.get("n_res", 512))
+    n_b, xb, tb = first("x_bc", "t_bc", F.get("n_bc", 128))
+    n_i, xi0, ti0 = first("x_ic", None, F.get("n_ic", 128))
+    specs = [
+        Blocks(lambda p, xi, ti: jnp.sqrt(l_res / n_r) * pinn.residuals(problem, u, p, xi[None], ti[None]), (xr, tr)),
+        Blocks(value_rows(l_bc, n_b), (xb, tb)),
+        Blocks(value_rows(l_bc, n_i), (xi0, ti0)),
+    ]
+    if arm == "P":
+        return specs
+    n, xf, tf = first("x_fk", "t_fk", F.get("n_fk", 128))
+    if arm in ("Astar", "A0"):
+        specs.append(Blocks(value_rows(l_data, n), (xf, tf)))
+    elif arm in ("C", "D", "Dprime"):
+        w = ad.arrays["weights"][:n]
+        zeros = [jnp.zeros((1,) + (problem.d,) * m) for m in range(w.shape[1])]
+        specs.append(Blocks(
+            lambda p, xi, ti, wi: jnp.sqrt(l_data / n) * local.residual_vector(u, p, xi[None], ti[None], zeros, wi[None]),
+            (xf, tf, w)))  # fmt: skip
+    else:
+        arr, sigma, chunk = ad.arrays, problem.sigma(), F.get("path_chunk")
+        M = min(int(F.get("M", 64)), arr["Y"].shape[1]) if arm == "E" else arr["Y"].shape[1]
+        X, dW, s = arr["X"][:n, :M], arr["dW"][:n, :M], arr["s"][:n, :M]
+        if arm == "E":
+
+            def rows(p, xi, ti, X, dW, s):
+                return jnp.sqrt(l_data / (n * M)) * model_payoff(u, p, xi, ti, X, dW, s, sigma)
+
+            specs.append(Blocks(rows, (xf, tf, X, dW, s)))
+        else:
+            c_level = level_weights(cfg)
+            c_word = 1.0 if c_level is None else jnp.asarray(c_level[ad.meta["level"]])
+
+            def rows(p, xi, ti, X, dW, s, Phi, norms):
+                Yth = model_payoff(u, p, xi, ti, X, dW, s, sigma, path_chunk=chunk)
+                return jnp.sqrt(l_data * c_word * norms / n) * jnp.mean(Yth[:, None] * Phi, axis=0) / norms
+
+            specs.append(Blocks(rows, (xf, tf, X, dW, s, arr["Phi"][:n], arr["norms"][:n])))
+    return specs
 
 
 # ------------------------------------------------------------------------------------------------
@@ -367,7 +464,8 @@ def build_energies(problem, cfg, pts, u, seed):
     tables = word_tables(problem.d, A.get("N", 0), A.get("N0", 2))
     M_e, chunk = int(E.get("M", 256)), E.get("path_chunk")
     ev = metrics.eval_paths(problem, pts["x_fk"][:n_e], pts["t_fk"][:n_e], tables, seed=seed, M=M_e, dt=D["dt"],
-                            mesh=D.get("mesh", "uniform"), backend=A.get("sig_backend", "auto"), path_chunk=chunk)  # fmt: skip
+                            mesh=D.get("mesh", "uniform"), backend=A.get("sig_backend", "auto"), path_chunk=chunk,
+                            wrap=D.get("wrap_paths", False))  # fmt: skip
     level = np.concatenate([[0], tables.level])
     meta = {"words": metrics.word_names(tables), "n_points": n_e, "M": M_e, "reference": "exact_u_payoff"}
     fn = eqx.filter_jit(lambda p, ev: metrics.word_energies(u, p, ev, problem.sigma(), path_chunk=chunk))
@@ -495,6 +593,8 @@ def train(cfg: dict, run_dir: str | Path, smoke: bool = False, resume: bool = Tr
     (run_dir / "ckpt").mkdir(parents=True, exist_ok=True)
     seed = int(cfg["seed"])
     steps = int(cfg["optim"]["steps"])
+    if cfg["optim"].get("stop_step"):  # the schedule keeps optim.steps (make_optimizer)
+        steps = min(steps, int(cfg["optim"]["stop_step"]))
     if smoke:
         steps = min(steps, SMOKE_MAX_STEPS)
     O, L = cfg["optim"], cfg.get("log", {})
@@ -524,6 +624,7 @@ def train(cfg: dict, run_dir: str | Path, smoke: bool = False, resume: bool = Tr
     data_term = make_data_term(problem, cfg, ad, u)
     data = {"pts": pts, "arm": ad.arrays}
     kappa_fns = build_kappa(problem, cfg, ad, u, seed)
+    full_specs = build_full_spectrum(problem, cfg, pts, ad, u)
     energy_fn, energy_meta = build_energies(problem, cfg, pts, u, seed)
     snap_steps, snap_final, snap_save = build_snapshots(problem, cfg, u, run_dir)
     setup_seconds = time.time() - t_setup
@@ -606,13 +707,19 @@ def train(cfg: dict, run_dir: str | Path, smoke: bool = False, resume: bool = Tr
             rec[f"kappa_t{ts:g}"] = k
             rec[f"rank_t{ts:g}"] = n
             spectra[f"t{ts:g}"] = ev
+        if full_specs:
+            F = cfg["kappa"]["full"]
+            ev = gn_spectrum_sum(full_specs, params)
+            summ = spectrum_summary(ev, F.get("cutoffs", [1e-2, 1e-4]), F.get("ratios", [10, 20]))
+            rec.update({f"full_{k}": v for k, v in summ.items()})
+            spectra["full"] = ev
         (run_dir / "kappa").mkdir(exist_ok=True)
         np.savez(run_dir / "kappa" / f"step{step}.npz", **spectra)  # eigenvalues of J J^T, descending
         log.write(rec)
 
     step, last_energies = start - 1, (None, None)
     for step in range(start, steps):
-        if kappa_fns and step in kappa_steps:
+        if (kappa_fns or full_specs) and step in kappa_steps:
             timed(do_kappa, step)
         if snap_save is not None and step in snap_steps:
             timed(snap_save, params, step)
@@ -624,7 +731,8 @@ def train(cfg: dict, run_dir: str | Path, smoke: bool = False, resume: bool = Tr
             log.write(rec)
             if not math.isfinite(lv):
                 status, reason = "halted", "non-finite loss"
-            loss0 = lv if loss0 is None else loss0
+            if loss0 is None:  # positive scale of the first loss: the U-statistic data term can be negative
+                loss0 = lv + 2.0 * max(0.0, -l_data * rec.get("data", 0.0))
             if loss0 and lv > 1e3 * loss0:
                 status, reason = "halted", f"loss {lv:.3e} > 1e3 x initial {loss0:.3e}"
             if est and time.time() - t0 > 2 * est:
@@ -650,7 +758,7 @@ def train(cfg: dict, run_dir: str | Path, smoke: bool = False, resume: bool = Tr
     if energy_fn is not None:
         rec = last_energies[1] if last_energies[0] == step else energy_fn(params)
         final.update({k: v for k, v in rec.items() if k != "E_w"})
-    if kappa_fns and kappa_final and status == "done":
+    if (kappa_fns or full_specs) and kappa_final and status == "done":
         do_kappa(steps)
     (run_dir / "final.json").write_text(json.dumps(final, indent=2))
     log.close()

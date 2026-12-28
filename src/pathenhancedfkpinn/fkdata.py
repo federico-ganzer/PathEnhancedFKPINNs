@@ -11,6 +11,10 @@ Model-side storage:
                n_i steps; block j has m_j steps and weight m_j.
 
 Paths of point i come from keys.derive(seed, "paths", i), so all arms of a seed share them.
+
+wrap=True (config data.wrap_paths) stores the model-side states wrapped into the box, so the network
+is only evaluated where it is trained. Needs a problem periodic over its box. Y, Phi and dW come from
+the unwrapped paths and do not change.
 """
 
 from __future__ import annotations
@@ -100,7 +104,7 @@ def _drift_fn(problem):
 
 
 def simulate_point(problem, x, t, key, ht_key, *, M, dt, n_max, mesh, tables, backend, J, block,
-                   keep_paths: bool = True):
+                   keep_paths: bool = True, wrap: bool = False):
     """Everything offline for one FK point. Returns a dict of arrays (no leading point axis).
     key drives the paths, ht_key the HT node draws."""
     s_grid, n_eff = point_grid(t, dt, n_max, mesh)
@@ -114,6 +118,8 @@ def simulate_point(problem, x, t, key, ht_key, *, M, dt, n_max, mesh, tables, ba
     S = ito_signature(time_augmented_increments(jnp.swapaxes(dW, 0, 1), ds), tables, backend)
     Phi, norms = features(S, tables, t)
     out = {"Y": Y, "Phi": Phi, "norms": norms, "XT": XT}
+    if wrap:  # model side only: Y is already computed
+        X = problem.wrap(X)
     if not keep_paths:  # point-label arms (A0, C) need no model-side storage
         d = X.shape[-1]
         out.update(X=jnp.zeros((M, 0, d)), dW=jnp.zeros((M, 0, d)), s=jnp.zeros((M, 0)), ds=jnp.zeros((M, 0)))
@@ -127,14 +133,14 @@ def simulate_point(problem, x, t, key, ht_key, *, M, dt, n_max, mesh, tables, ba
 
 def precompute(problem, x_fk, t_fk, *, seed: int, M: int, dt: float, tables: WordTables,
                mesh: str = "uniform", J: int | None = None, backend: str = "auto",
-               block: int | None = None, keep_paths: bool = True) -> FKData:  # fmt: skip
+               block: int | None = None, keep_paths: bool = True, wrap: bool = False) -> FKData:  # fmt: skip
     """Offline FK data for all FK points (sequential over points to bound memory)."""
     n_max = int(ceil(problem.T / dt - 1e-9))
     fn = jax.jit(
         lambda x, t, i: simulate_point(
             problem, x, t, derive(seed, "paths", i), derive(seed, "ht", i), M=M, dt=dt,
             n_max=n_max, mesh=mesh, tables=tables, backend=backend, J=J, block=block,
-            keep_paths=keep_paths,
+            keep_paths=keep_paths, wrap=wrap,
         )
     )  # fmt: skip
     P = x_fk.shape[0]
@@ -146,7 +152,7 @@ def precompute(problem, x_fk, t_fk, *, seed: int, M: int, dt: float, tables: Wor
         X=stack("X"), dW=stack("dW"), s=stack("s"), ds=stack("ds"),
         mode=("full" if J is None else "ht") if keep_paths else "labels_only",
         meta=dict(M=M, dt=dt, n_max=n_max, mesh=mesh, J=J, seed=seed, N=tables.N, N0=tables.N0,
-                  words=len(tables.feats), backend=backend),
+                  words=len(tables.feats), backend=backend, wrap=wrap),
     )  # fmt: skip
 
 

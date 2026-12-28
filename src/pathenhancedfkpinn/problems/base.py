@@ -86,6 +86,17 @@ class Parabolic:
         zs = gx @ z if z.ndim == 2 else z * gx
         return u_t - Lu - self.F(x, u(x, t), zs) - self.f(x)
 
+    def periodic(self) -> bool:
+        """True if u, u0, f and the coefficients are periodic in x with the box as period."""
+        return False
+
+    def wrap(self, X: jax.Array) -> jax.Array:
+        """Path states (..., d) moved into the box by whole periods. Only for periodic problems."""
+        if not self.periodic():
+            raise ValueError(f"problem {self.name!r} has no spatial period on its box: paths cannot be wrapped")
+        lo, hi = self.lo_hi(X.dtype)
+        return lo + jnp.mod(X - lo, hi - lo)
+
     # --- sampling ----------------------------------------------------------------------------
 
     def lo_hi(self, dtype=jnp.float64):

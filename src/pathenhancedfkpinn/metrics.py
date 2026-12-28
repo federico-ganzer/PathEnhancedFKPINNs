@@ -101,20 +101,20 @@ def word_names(tables: WordTables) -> list[str]:
     return ["empty"] + ["".join(str(c) for c in w) for w in tables.feats]
 
 
-def _simulate(problem, x, t, key, *, M, dt, n_max, mesh, tables, backend, keep_paths):
+def _simulate(problem, x, t, key, *, M, dt, n_max, mesh, tables, backend, keep_paths, wrap):
     from pathenhancedfkpinn.fkdata import simulate_point
 
     return simulate_point(problem, x, t, key, key, M=M, dt=dt, n_max=n_max, mesh=mesh, tables=tables,
-                          backend=backend, J=None, block=None, keep_paths=keep_paths)  # fmt: skip
+                          backend=backend, J=None, block=None, keep_paths=keep_paths, wrap=wrap)  # fmt: skip
 
 
 def eval_paths(problem, x, t, tables: WordTables, *, seed: int, M: int, dt: float, mesh: str = "uniform",
-               backend: str = "auto", path_chunk: int | None = None) -> dict:  # fmt: skip
+               backend: str = "auto", path_chunk: int | None = None, wrap: bool = False) -> dict:  # fmt: skip
     """Fixed evaluation paths at points x (P, d), t (P,), keyed by (seed, 'energy_paths', i), with
     features and Yref = Y^u, the exact solution's model payoff on each path (P, M)."""
     n_max = int(ceil(problem.T / dt - 1e-9))
     fn = jax.jit(partial(_simulate, problem, M=M, dt=dt, n_max=n_max, mesh=mesh, tables=tables,
-                         backend=backend, keep_paths=True))  # fmt: skip
+                         backend=backend, keep_paths=True, wrap=wrap))  # fmt: skip
     outs = [fn(x[i], t[i], derive(seed, "energy_paths", i)) for i in range(x.shape[0])]
     stack = lambda k: jnp.stack([o[k] for o in outs])  # noqa: E731
     ev = dict(x=x, t=t, X=stack("X"), dW=stack("dW"), s=stack("s"), Phi=stack("Phi"), norms=stack("norms"))
@@ -136,3 +136,17 @@ def word_energies(u, params, ev: dict, sigma, path_chunk: int | None = None) -> 
 
     E = jax.lax.map(one, (ev["x"], ev["t"], ev["X"], ev["dW"], ev["s"], ev["Phi"], ev["norms"], ev["Yref"]))
     return E.mean(axis=0)
+
+
+# ------------------------------------------------------------------------------------------------
+# steps to tolerance
+# ------------------------------------------------------------------------------------------------
+
+
+def steps_to_tol(steps, errs, tol: float) -> int | None:
+    """First evaluation step with error <= tol there and at the next evaluation (a single dip does not
+    count). None if the run never gets there."""
+    for s, e0, e1 in zip(steps, errs, errs[1:]):
+        if e0 <= tol and e1 <= tol:
+            return int(s)
+    return None

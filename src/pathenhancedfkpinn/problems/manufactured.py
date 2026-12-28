@@ -42,6 +42,9 @@ class Manufactured(Parabolic):
     def u0(self, x):
         return self._ustar(x)
 
+    def periodic(self) -> bool:
+        return self.box == ((-1.0, 1.0),) and float(self.k).is_integer()
+
     def f(self, x):
         if self.variant == "two_mode_heat":
             return jnp.zeros((), x.dtype)
