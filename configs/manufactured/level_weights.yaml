@@ -1,0 +1,25 @@
+# Layer on top of base.yaml + manufactured/prelim.yaml (k = 4, M = 500, dt = 1e-3): does reweighting the
+# signature levels of arm B speed up training? Submission: slurm/level_weights.sh.
+# Same network, points, path draws and base loss weights as the prelim runs. What differs:
+#   stop_step   training stops at 10k on the 30k learning-rate schedule, so steps line up with prelim
+#   wrap_paths  the network is evaluated on paths wrapped into [-1, 1] (u*, f have period 2; labels unchanged)
+#   eval.every  250 instead of 1000: times the first steps at rel_l2_T <= 1e-2
+#   kappa.full  spectrum of the whole weighted loss (residual + boundary + data) next to the data term's
+#   snapshots   u on a grid every 250 steps, for the sin(pi x) and sin(4 pi x) error coefficients
+# Arms (level weights c = arm_opts.level_weights; weights.data = 10 x the scale):
+#   weight on a time-constant k = 4 error about 45: Astar x45, B x16, Bw2 c = (1, 7.9, 41.6),
+#   Bw3 c = (1, 0, 0, 55) with N = 3, E x5. References: P, Astar, B, E, D.
+optim: {stop_step: 10000}
+data: {wrap_paths: true}
+eval: {every: 250}
+kappa:
+  steps: [0, 1000, final]
+  slices: [1.0]
+  full: {n_res: 512, n_bc: 128, n_ic: 128, n_fk: 128, M: 64, path_chunk: 50, cutoffs: [0.01, 0.0001], ratios: [10, 20]}
+snapshots:
+  steps: [0, 250, 500, 750, 1000, 1250, 1500, 1750, 2000, 2250, 2500, 2750, 3000, 3250, 3500, 3750, 4000,
+          4250, 4500, 4750, 5000, 5250, 5500, 5750, 6000, 6250, 6500, 6750, 7000, 7250, 7500, 7750, 8000,
+          8250, 8500, 8750, 9000, 9250, 9500, 9750, final]
+  n_x: 513
+  t: [0.25, 0.5, 1.0]
+  N: 0
